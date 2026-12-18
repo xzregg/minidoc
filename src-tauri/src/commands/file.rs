@@ -66,7 +66,7 @@ pub async fn launch_new_instance(path: String) -> Result<(), String> {
 ///
 /// 支持大文件流式读取，自动处理 UTF-8 编码
 #[tauri::command]
-pub async fn read_file(path: String) -> Result<String, String> {
+pub async fn read_file(path: String, text_only: Option<bool>) -> Result<String, String> {
     eprintln!("[MiniDoc] read_file called with path: {}", path);
 
     let absolute_path = to_absolute(&path)
@@ -108,10 +108,20 @@ pub async fn read_file(path: String) -> Result<String, String> {
 
     match result {
         Ok(content) => {
+            if text_only.unwrap_or(false) && content.contains('\0') {
+                return Err("该文件不是文本文件".to_string());
+            }
             eprintln!("[MiniDoc] Successfully read {} bytes from {}", content.len(), path);
             Ok(content)
         }
         Err(e) => {
+            if text_only.unwrap_or(false) {
+                return Err(if e.kind() == std::io::ErrorKind::InvalidData {
+                    "该文件不是 UTF-8 文本文件".to_string()
+                } else {
+                    FileError::from(e).to_string()
+                });
+            }
             eprintln!("[MiniDoc] Failed to read file as UTF-8: {}", e);
 
             // 尝试以二进制方式读取，然后进行编码转换
@@ -771,5 +781,37 @@ pub async fn open_in_browser(path: String) -> Result<(), String> {
             eprintln!("[MiniDoc] Failed to open file: {}", e);
             Err(format!("无法打开文件: {}", e))
         }
+    }
+}
+
+#[cfg(test)]
+mod text_drop_tests {
+    use super::read_file;
+
+    #[test]
+    fn strict_text_read_opens_utf8_with_any_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["note.txt", "server.log", "data.json", "config.yaml", "README", ".env"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "中文文本\nkey=value\n").unwrap();
+            let content = tauri::async_runtime::block_on(read_file(path.to_string_lossy().into(), Some(true))).unwrap();
+            assert_eq!(content, "中文文本\nkey=value\n");
+        }
+    }
+
+    #[test]
+    fn strict_text_read_rejects_binary_without_lossy_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        for bytes in [vec![0xff, 0xfe, 0x80], vec![b'P', b'K', 0, 0]] {
+            let path = dir.path().join("attachment.bin");
+            std::fs::write(&path, bytes).unwrap();
+            assert!(tauri::async_runtime::block_on(read_file(path.to_string_lossy().into(), Some(true))).is_err());
+        }
+    }
+
+    #[test]
+    fn strict_text_read_accepts_empty_file() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert_eq!(tauri::async_runtime::block_on(read_file(file.path().to_string_lossy().into(), Some(true))).unwrap(), "");
     }
 }

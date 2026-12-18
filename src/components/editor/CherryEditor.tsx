@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
 import Cherry from 'cherry-markdown';
 import { save } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
@@ -18,6 +19,7 @@ interface CherryEditorProps {
 export function CherryEditor({ className = '' }: CherryEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<Cherry | null>(null);
+  const [imagePreview, setImagePreview] = useState<{ src: string; alt: string; failed?: boolean } | null>(null);
 
   // 🔴 记录每个文件的滚动位置
   const scrollPositionsRef = useRef<Map<string, { editor: number; preview: number }>>(new Map());
@@ -304,6 +306,7 @@ ${htmlContent}
     // 清理容器内容
     containerRef.current.innerHTML = '';
 
+    let removePreviewListeners: (() => void) | undefined;
     try {
       const editor = new Cherry({
         el: containerRef.current,
@@ -499,26 +502,63 @@ ${htmlContent}
       });
 
       editorRef.current = editor;
-      // 文档链接在当前编辑器打开，网页链接交给系统浏览器
-      const previewer = containerRef.current?.querySelector('.cherry-previewer');
-      if (previewer) {
+      // 图片在当前窗口预览，Markdown 在编辑器打开，HTML 交给浏览器，其他链接拦截提示
+      const eventContainer = containerRef.current;
+      if (eventContainer) {
         const handleLinkClick = (e: Event) => {
-          const target = e.target as HTMLElement;
+          if (!(e.target instanceof Element)) return;
+          const target = e.target;
+          if (!target.closest('.cherry-previewer')) return;
+          const image = target.closest('img');
+          if (image && (e.type === 'dblclick' || image.closest('a'))) {
+            e.preventDefault();
+            e.stopPropagation();
+            const src = image.getAttribute('src');
+            if (src) setImagePreview({ src, alt: image.getAttribute('alt') || '图片' });
+            return;
+          }
+          if (e.type === 'dblclick') return;
           const link = target.closest('a');
           const href = link?.getAttribute('href')?.trim();
           if (href) {
-            if (/^https?:\/\//i.test(href) || href.startsWith('//')) {
+            if (/\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(href.split(/[?#]/)[0])
+              && (!/^[a-z][a-z\d+.-]*:/i.test(href) || /^(https?|file|asset):/i.test(href))) {
+              e.preventDefault();
+              e.stopPropagation();
+              try {
+                let src = href;
+                if (!/^(https?|asset):/i.test(href) && !href.startsWith('//')) {
+                  const baseDir = currentFileDirRef.current;
+                  if (!href.startsWith('/') && !href.startsWith('file:') && baseDir === null) {
+                    throw new Error('请先保存当前文档，再打开相对图片链接');
+                  }
+                  const baseUrl = `file://${(baseDir || '').split('/').map(encodeURIComponent).join('/')}/`;
+                  src = resolveImageSrc(decodeURIComponent(new URL(href, baseUrl).pathname), null);
+                }
+                setImagePreview({ src, alt: link!.textContent || '图片' });
+              } catch (err) {
+                error(`打开图片失败: ${err instanceof Error ? err.message : String(err)}`);
+              }
+            } else if (/^https?:\/\//i.test(href) || href.startsWith('//')) {
               e.preventDefault();
               e.stopPropagation();
               open(link!.href).catch(err => console.error('[Link] 打开失败:', err));
-            } else if (!/^[a-z][a-z\d+.-]*:/i.test(href) && /\.(md|markdown)$/i.test(href.split(/[?#]/)[0])) {
+            } else if (href.split(/[?#]/)[0] && (!/^[a-z][a-z\d+.-]*:/i.test(href) || /^file:/i.test(href))) {
               e.preventDefault();
               e.stopPropagation();
-              const openDocument = async () => {
+              const isMarkdown = /\.(md|markdown|mkd|mdwn)$/i.test(href.split(/[?#]/)[0]);
+              const openLocalFile = async () => {
                 const baseDir = currentFileDirRef.current;
-                if (baseDir === null) throw new Error('请先保存当前文档，再打开相对链接');
-                const baseUrl = `file://${baseDir.split('/').map(encodeURIComponent).join('/')}/`;
+                if (baseDir === null && !href.startsWith('/') && !/^file:/i.test(href)) {
+                  throw new Error('请先保存当前文档，再打开相对链接');
+                }
+                const baseUrl = `file://${(baseDir || '').split('/').map(encodeURIComponent).join('/')}/`;
                 const path = decodeURIComponent(new URL(href, baseUrl).pathname);
+                if (!isMarkdown) {
+                  if (/\.html?$/i.test(path)) await invoke('open_in_browser', { path });
+                  else error('暂不支持打开此文件或目录链接');
+                  return;
+                }
                 const store = useFileStore.getState();
                 if (store.currentFile?.path === path) return;
                 // 与侧边栏切换文件一致，先保存当前修改，保存失败则不切换
@@ -539,13 +579,20 @@ ${htmlContent}
                 });
                 store.setHighlightedPath(path);
               };
-              openDocument().catch(err => error(`打开文档失败: ${err instanceof Error ? err.message : String(err)}`));
+              openLocalFile().catch(err => error(`打开${isMarkdown ? '文档' : '文件'}失败: ${err instanceof Error ? err.message : String(err)}`));
+            } else if (!href.startsWith('#')) {
+              e.preventDefault();
+              e.stopPropagation();
+              error('暂不支持打开此协议的链接');
             }
           }
         };
-        previewer.addEventListener('click', handleLinkClick);
-        // 保存处理函数引用用于清理
-        (previewer as any)._linkClickHandler = handleLinkClick;
+        eventContainer.addEventListener('click', handleLinkClick, true);
+        eventContainer.addEventListener('dblclick', handleLinkClick, true);
+        removePreviewListeners = () => {
+          eventContainer.removeEventListener('click', handleLinkClick, true);
+          eventContainer.removeEventListener('dblclick', handleLinkClick, true);
+        };
       }
 
       console.log('Cherry editor initialized');
@@ -554,12 +601,7 @@ ${htmlContent}
     }
 
     return () => {
-      // 清理链接点击事件监听
-      const previewer = containerRef.current?.querySelector('.cherry-previewer');
-      if (previewer && (previewer as any)._linkClickHandler) {
-        previewer.removeEventListener('click', (previewer as any)._linkClickHandler);
-        delete (previewer as any)._linkClickHandler;
-      }
+      removePreviewListeners?.();
       editorRef.current?.destroy();
     };
   }, []);
@@ -575,6 +617,7 @@ ${htmlContent}
 
   useEffect(() => {
     if (!editorRef.current || !currentFile) return;
+    setImagePreview(null);
 
     const cherryContainer = containerRef.current?.querySelector('.cherry') as HTMLElement;
     const editorScrollEl = cherryContainer?.querySelector('.cherry-editor .CodeMirror-scroll') as HTMLElement;
@@ -718,6 +761,30 @@ ${htmlContent}
   return (
     <div className={`cherry-editor-wrapper w-full h-full min-w-full min-h-full max-w-full max-h-full ${className}`}>
       <div ref={containerRef} className="cherry-markdown w-full h-full min-w-full min-h-full max-w-full max-h-full" />
+      <Dialog.Root open={imagePreview !== null} onOpenChange={(open) => { if (!open) setImagePreview(null); }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 bg-black/80" />
+          <Dialog.Content
+            aria-describedby={undefined}
+            className="fixed left-1/2 top-1/2 z-50 flex max-h-[90vh] max-w-[90vw] -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-3 rounded-lg bg-white p-4 shadow-2xl dark:bg-gray-900"
+          >
+            <div className="flex w-full items-center justify-between gap-6">
+              <Dialog.Title className="text-sm font-medium text-gray-900 dark:text-gray-100">图片预览</Dialog.Title>
+              <Dialog.Close className="rounded px-3 py-1 text-sm text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800">关闭</Dialog.Close>
+            </div>
+            {imagePreview?.failed ? (
+              <p role="alert" className="p-6 text-sm text-gray-600 dark:text-gray-300">图片加载失败，请检查图片路径或文件是否存在</p>
+            ) : imagePreview && (
+              <img
+                src={imagePreview.src}
+                alt={imagePreview.alt}
+                className="min-h-0 max-h-[75vh] max-w-full object-contain"
+                onError={() => setImagePreview(preview => preview && { ...preview, failed: true })}
+              />
+            )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   );
 }

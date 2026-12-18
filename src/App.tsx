@@ -285,19 +285,12 @@ function App() {
             const dirName = filePath.split('/').pop() || filePath;
             successRef.current(`已加载目录：${dirName}`);
           } else {
-            const ext = await path.extname(filePath);
-            const isMarkdown = ['md', 'markdown', 'mkd', 'mdwn'].includes(ext.toLowerCase()) || ['.md', '.markdown', '.mkd', '.mdwn'].includes(ext.toLowerCase());
-
-            if (!isMarkdown) {
-              errorRef.current(`不支持的文件类型：${ext}，仅支持 Markdown 文件`);
-              return;
-            }
-
-            const content = await invoke<string>('read_file', { path: filePath });
+            const content = await invoke<string>('read_file', { path: filePath, textOnly: true });
             const fileMtime = await invoke<number>('get_file_mtime', { path: filePath });
             const fileName = await path.basename(filePath);
             const dirPath = await path.dirname(filePath);
 
+            setFileOpened(true);
             openFileRef.current({
               path: filePath,
               name: fileName,
